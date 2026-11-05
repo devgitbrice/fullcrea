@@ -7,7 +7,6 @@ import { EMPTY_MARKERS } from '@/lib/timeline/types';
 // Les pistes et clips portent l'id de leur timeline ; les lignes écrites avant
 // l'introduction des timelines multiples appartiennent à la timeline principale.
 const MAIN_SEQUENCE_ID = 'seq_main';
-import { STORAGE_BUCKET } from './client';
 
 // Supabase renvoie des PostgrestError qui ne sont PAS des Error.
 // On les transforme pour avoir un message lisible côté UI.
@@ -486,43 +485,48 @@ export async function deleteProjectRow(
   if (error) throw pgError('Suppression fullcrea_projects échouée', error);
 }
 
-// --- Storage : upload d'un fichier importé ---
+// --- Médias : envoi d'un fichier importé dans OneDrive (GENNN CUT/<projet>/) ---
+//
+// 1. /api/onedrive/upload (jeton Supabase) ouvre une session d'envoi OneDrive ;
+// 2. le fichier part directement à OneDrive, par morceaux (aucune limite de taille) ;
+// 3. l'adresse du média est /api/onedrive/media/<id>/<nom> (redirige vers un lien OneDrive temporaire).
+
+const CHUNK = 5 * 1024 * 1024; // multiple de 320 Kio, comme l'exige OneDrive
 
 export async function uploadAsset(
   supabase: SupabaseClient,
-  userId: string,
+  _userId: string,
   projectId: string,
   file: File
 ): Promise<{ src: string; storagePath: string }> {
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const path = `${userId}/${projectId}/${Date.now()}_${safeName}`;
-  const { error } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .upload(path, file, { upsert: false, contentType: file.type || undefined });
-  if (error) {
-    throw new Error(`Storage upload failed: ${error.message}`);
-  }
-  const { data } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(path);
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Session expirée : reconnecte-toi.');
 
-  // Vérifie que l'URL publique fonctionne. Si le bucket n'est pas marqué Public,
-  // l'upload réussit mais l'URL retourne 400/404 → le fichier serait inutilisable
-  // après un reload. On échoue ici pour le détecter.
-  try {
-    const probe = await fetch(data.publicUrl, { method: 'HEAD' });
-    if (!probe.ok) {
-      throw new Error(
-        `Le fichier a été uploadé mais l'URL publique renvoie HTTP ${probe.status}. ` +
-        `Vérifie que le bucket 'fullcrea-assets' est marqué Public dans Supabase → Storage.`
-      );
-    }
-  } catch (probeErr) {
-    if (probeErr instanceof TypeError) {
-      // Erreur réseau (CORS, offline) — on laisse passer plutôt que de bloquer
-      console.warn('[fullcrea] HEAD probe a échoué (réseau)', probeErr);
-    } else {
-      throw probeErr;
-    }
+  const start = await fetch('/api/onedrive/upload', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId, fileName: file.name }),
+  });
+  const started = await start.json().catch(() => ({}));
+  if (!start.ok || !started.uploadUrl) {
+    throw new Error(`Envoi vers OneDrive impossible : ${started.error ?? `HTTP ${start.status}`}`);
   }
 
-  return { src: data.publicUrl, storagePath: path };
+  let item: { id?: string; name?: string } = {};
+  const size = file.size;
+  if (size === 0) throw new Error('Fichier vide');
+  for (let from = 0; from < size; from += CHUNK) {
+    const to = Math.min(size, from + CHUNK);
+    const res = await fetch(started.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Range': `bytes ${from}-${to - 1}/${size}` },
+      body: file.slice(from, to),
+    });
+    if (res.status === 200 || res.status === 201) item = await res.json();
+    else if (res.status !== 202) throw new Error(`Envoi OneDrive interrompu (HTTP ${res.status})`);
+  }
+  if (!item.id) throw new Error('OneDrive n\'a pas confirmé le fichier');
+
+  const src = `${window.location.origin}/api/onedrive/media/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name ?? file.name)}`;
+  return { src, storagePath: '' };
 }
